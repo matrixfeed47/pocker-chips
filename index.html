@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Покерные фишки</title>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background-color: var(--tg-theme-bg-color, #18222d);
+            color: var(--tg-theme-text-color, #ffffff);
+            margin: 0; padding: 12px; display: flex; flex-direction: column; height: 96vh; box-sizing: border-box;
+        }
+        .card { background: rgba(255,255,255,0.06); border-radius: 14px; padding: 14px; margin-bottom: 10px; }
+        .header { text-align: center; padding: 10px; }
+        .pot { font-size: 26px; font-weight: bold; color: #4cd964; }
+        .stage { font-size: 12px; text-transform: uppercase; letter-spacing: 1px; opacity: 0.7; }
+        .players { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+        .player {
+            display: flex; justify-content: space-between; align-items: center;
+            padding: 10px 14px; border-radius: 10px; background: rgba(255,255,255,0.05);
+            border: 2px solid transparent;
+        }
+        .player.active { border-color: #ffcc00; background: rgba(255, 204, 0, 0.12); }
+        .player.folded { opacity: 0.4; }
+        .badge { background: #fff; color: #000; font-weight: bold; border-radius: 50%; padding: 2px 6px; font-size: 11px; margin-left: 6px; }
+        .controls { padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.1); }
+        .btn-row { display: flex; gap: 8px; margin-top: 8px; }
+        button {
+            flex: 1; padding: 13px 8px; border: none; border-radius: 10px; font-size: 15px; font-weight: 600; cursor: pointer;
+            background: var(--tg-theme-button-color, #3390ec); color: var(--tg-theme-button-text-color, #fff);
+        }
+        button.fold { background: #e53935; }
+        button.call { background: #43a047; }
+        button.secondary { background: rgba(255,255,255,0.15); font-size: 12px; padding: 9px 6px; }
+        button.selected-win { background: #ffcc00; color: #000; border: 2px solid #fff; }
+        input[type=text], input[type=number] {
+            width: 100%; padding: 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.2);
+            background: rgba(0,0,0,0.25); color: #fff; font-size: 15px; box-sizing: border-box; margin-top: 4px;
+        }
+        .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+        .grid-3 label { font-size: 11px; opacity: 0.8; display: block; }
+        input[type=range] { width: 100%; margin: 8px 0; }
+        .admin-bar { display: flex; gap: 5px; margin-bottom: 8px; }
+        .room-code { font-weight: bold; letter-spacing: 2px; color: #ffcc00; }
+        .modal {
+            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88);
+            z-index: 100; padding: 16px; overflow-y: auto; flex-direction: column;
+        }
+        .wl-item { display: flex; justify-content: space-between; align-items: center; padding: 8px; background: rgba(255,255,255,0.07); border-radius: 8px; margin-bottom: 6px; }
+        .sidepots { font-size: 12px; color: #ffcc00; margin-top: 4px; }
+        .switch-row { display: flex; align-items: center; gap: 8px; margin: 10px 0 14px; font-size: 14px; }
+        .switch-row input { width: 18px; height: 18px; }
+        .timer-badge { background: rgba(255,255,255,0.12); padding: 2px 8px; border-radius: 8px; font-variant-numeric: tabular-nums; }
+    </style>
+</head>
+<body>
+
+<div id="lobby" class="card" style="margin-top: auto; margin-bottom: auto;">
+    <h2 style="margin:0 0 6px; text-align:center;">🃏 Покерные фишки</h2>
+    <div style="text-align:center; font-size:12px; opacity:0.6; margin-bottom:12px;">Ваш ID: <span id="myIdLabel"></span></div>
+
+    <label style="font-size:13px; opacity:0.8;">Ваше имя за столом:</label>
+    <input type="text" id="playerName" placeholder="Введите имя" style="margin-bottom:12px;">
+
+    <div style="background:rgba(0,0,0,0.2); padding:10px; border-radius:10px; margin-bottom:12px;">
+        <div style="font-size:12px; opacity:0.7; margin-bottom:8px;">⚙️ Настройки нового стола:</div>
+        <div class="grid-3">
+            <div><label>Стек:</label><input type="number" id="startStack" value="10000" step="100"></div>
+            <div><label>Мал. блайнд:</label><input type="number" id="startSb" value="50" step="10"></div>
+            <div><label>Таймер (мин):</label><input type="number" id="blindMinutes" value="0" min="0" max="120"></div>
+        </div>
+        <div style="font-size:11px; opacity:0.6;">* Таймер 0 = блайнды повышаются вручную</div>
+        <div class="switch-row" style="margin-bottom:0;">
+            <input type="checkbox" id="useWhitelist">
+            <label for="useWhitelist">Включить вайтлист (вход только по списку)</label>
+        </div>
+    </div>
+
+    <button onclick="createRoom()" style="width:100%; margin-bottom:14px;">➕ Создать новый стол (Хост)</button>
+
+    <div style="text-align:center; opacity:0.5; margin-bottom:10px; font-size:13px;">— или войти по коду —</div>
+    <input type="text" id="joinCode" placeholder="КОД КОМНАТЫ (4 СИМВОЛА)" maxlength="4" style="text-transform:uppercase; text-align:center; font-size:18px; letter-spacing:4px; margin-bottom:10px;">
+    <button class="call" onclick="joinRoom()" style="width:100%;">🚪 Подключиться к столу</button>
+    <div id="statusMsg" style="text-align:center; font-size:13px; color:#ffcc00; margin-top:10px;"></div>
+</div>
+
+<div id="game" style="display:none; flex-direction:column; height:100%;">
+    <div class="header card">
+        <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; opacity:0.9; margin-bottom:4px;">
+            <span>Код: <span class="room-code" id="displayCode">----</span></span>
+            <span id="timerBox" class="timer-badge" style="display:none;" onclick="toggleTimerPause()">⏱ 00:00</span>
+            <span id="blindsInfo">Блайнды: 50 / 100</span>
+        </div>
+        <div class="stage" id="stage">Ожидание игроков</div>
+        <div class="pot">Общий банк: <span id="pot">0</span></div>
+        <div class="sidepots" id="sidepotsInfo"></div>
+    </div>
+
+    <div class="admin-bar" id="adminBar" style="display:none;">
+        <button class="secondary" onclick="hostUndo()">↩️ Отмена</button>
+        <button class="secondary" onclick="hostBlinds()">⬆️ Блайнды x2</button>
+        <button class="secondary" onclick="openWlModal()">🛡 Вайтлист</button>
+        <button class="secondary" onclick="hostReset()">🗑 Сброс</button>
+    </div>
+
+    <div class="players" id="playersList"></div>
+    <div class="controls" id="controls"></div>
+</div>
+
+<div id="wlModal" class="modal">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+        <h3 style="margin:0;">🛡 Управление вайтлистом</h3>
+        <button class="secondary" style="flex:0; padding:8px 14px;" onclick="closeWlModal()">✕</button>
+    </div>
+
+    <div class="switch-row">
+        <input type="checkbox" id="modalWlToggle" onchange="toggleWlMode(this.checked)">
+        <label for="modalWlToggle">Пускать только игроков из списка</label>
+    </div>
+
+    <div style="display:flex; gap:6px; margin-bottom:14px;">
+        <input type="text" id="wlInput" placeholder="Добавить ID или имя" style="margin:0;">
+        <button style="flex:0 0 95px;" onclick="addManualWl()">Добавить</button>
+    </div>
+
+    <div id="pendingSection" style="margin-bottom:14px;">
+        <div style="font-size:13px; color:#ffcc00; margin-bottom:6px;">⏳ Входящие заявки:</div>
+        <div id="pendingList"></div>
+    </div>
+
+    <div style="font-size:13px; opacity:0.8; margin-bottom:6px;">✅ Допущенные игроки:</div>
+    <div id="approvedList"></div>
+</div>
+
+<script>
+    const tg = window.Telegram?.WebApp;
+    if (tg) tg.expand();
+
+    const tgUser = tg?.initDataUnsafe?.user;
+    const myId = String(tgUser?.id || localStorage.getItem("poker_uid") || Math.floor(100000 + Math.random() * 900000));
+    localStorage.setItem("poker_uid", myId);
+    document.getElementById("myIdLabel").innerText = myId;
+    document.getElementById("playerName").value = tgUser?.first_name || localStorage.getItem("poker_uname") || "";
+
+    const BROKERS = [
+        "wss://broker.emqx.io:8084/mqtt",
+        "wss://broker.hivemq.com:8884/mqtt"
+    ];
+    let brokerIdx = 0;
+    let client = null;
+    let isHost = false;
+    let roomCode = "";
+    let historyStack = [];
+    let selectedWinners = [];
+    let timerInterval = null;
+    let joinTimeout = null;
+
+    let state = {
+        players: [],
+        pots: [],
+        pot: 0,
+        start_stack: 10000,
+        sb: 50,
+        bb: 100,
+        blind_sec: 0,
+        time_left: 0,
+        timer_paused: false,
+        pending_double: false,
+        dealer_idx: 0,
+        turn_idx: 0,
+        stage: "WAITING",
+        current_bet: 0,
+        min_raise: 100,
+        host_id: myId,
+        wl_enabled: false,
+        whitelist: [],
+        pending: []
+    };
+
+    function setStatus(txt) { document.getElementById("statusMsg").innerText = txt; }
+    function topicState() { return `tg-poker-irl-v4/${roomCode}/state`; }
+    function topicCmd() { return `tg-poker-irl-v4/${roomCode}/cmd`; }
+
+    function snapshot() {
+        historyStack.push(JSON.stringify(state));
+        if (historyStack.length > 20) historyStack.shift();
+    }
+
+    function connectMqtt(onConnected) {
+        if (client) { try { client.end(true); } catch (e) {} }
+        const url = BROKERS[brokerIdx % BROKERS.length];
+        client = mqtt.connect(url, {
+            clientId: "pk_" + myId + "_" + Math.random().toString(36).substring(2, 6),
+            clean: true,
+            connectTimeout: 5000,
+            reconnectPeriod: 2000
+        });
+
+        client.on("connect", () => {
+            onConnected();
+        });
+
+        client.on("error", () => {
+            brokerIdx++;
+        });
+    }
+
+    // === СОЗДАНИЕ СТОЛА (ХОСТ) ===
+    function createRoom() {
+        const name = document.getElementById("playerName").value.trim() || "Хост";
+        const sStack = Math.max(100, parseInt(document.getElementById("startStack").value) || 10000);
+        const sSb = Math.max(1, parseInt(document.getElementById("startSb").value) || 50);
+        const bMin = Math.max(0, parseInt(document.getElementById("blindMinutes").value) || 0);
+        const wlOn = document.getElementById("useWhitelist").checked;
+
+        localStorage.setItem("poker_uname", name);
+        isHost = true;
+        roomCode = Math.random().toString(36).substring(2, 6).toUpperCase();
+        setStatus("Создаем облачный стол...");
+
+        state.start_stack = sStack;
+        state.sb = sSb;
+        state.bb = sSb * 2;
+        state.blind_sec = bMin * 60;
+        state.time_left = bMin * 60;
+        state.host_id = myId;
+        state.wl_enabled = wlOn;
+        state.whitelist = [{ id: myId, name }];
+
+        connectMqtt(() => {
+            client.subscribe(topicCmd());
+            client.on("message", (topic, payload) => {
+                if (topic === topicCmd()) {
+                    try { handleCommand(JSON.parse(payload.toString())); } catch (e) {}
+                }
+            });
+            addPlayerLogic(myId, name);
+            startBlindTimerLoop();
+            enterGameUI();
+            broadcast();
+        });
+    }
+
+    // === ПОДКЛЮЧЕНИЕ К СТОЛУ (ИГРОК) ===
+    function joinRoom() {
+        const name = document.getElementById("playerName").value.trim() || "Игрок";
+        const code = document.getElementById("joinCode").value.trim().toUpperCase();
+        if (code.length < 4) return setStatus("Введите 4-значный код стола");
+
+        localStorage.setItem("poker_uname", name);
+        isHost = false;
+        roomCode = code;
+        setStatus("Подключаемся к столу " + code + "...");
+
+        connectMqtt(() => {
+            client.subscribe(topicState());
+            client.on("message", (topic, payload) => {
+                if (topic === topicState()) {
+                    try {
+                        const msg = JSON.parse(payload.toString());
+                        if (msg.type === "STATE") {
+                            clearTimeout(joinTimeout);
+                            state = msg.state;
+                            if (document.getElementById("game").style.display === "none") enterGameUI();
+                            render();
+                        } else if (msg.type === "KICKED" && msg.target_id === myId) {
+                            alert("Хост удалил вас из-за стола.");
+                            location.reload();
+                        }
+                    } catch (e) {}
+                }
+            });
+
+            sendCmd({ cmd: "join", id: myId, name });
+
+            clearTimeout(joinTimeout);
+            joinTimeout = setTimeout(() => {
+                if (document.getElementById("game").style.display === "none") {
+                    setStatus("Стол не отвечает. Проверьте код или попросите хоста открыть экран.");
+                }
+            }, 8000);
+        });
+    }
+
+    function enterGameUI() {
+        document.getElementById("lobby").style.display = "none";
+        document.getElementById("game").style.display = "flex";
+        document.getElementById("displayCode").innerText = roomCode;
+    }
+
+    function sendCmd(obj) {
+        if (isHost) handleCommand(obj);
+        else if (client && client.connected) {
+            client.publish(topicCmd(), JSON.stringify(obj));
+        }
+    }
+
+    function broadcast() {
+        if (!isHost) return;
+        selectedWinners = [];
+        render();
+        if (document.getElementById("wlModal").style.display === "flex") renderWlModal();
+        if (client && client.connected) {
+            client.publish(topicState(), JSON.stringify({ type: "STATE", state }), { retain: true });
+        }
+    }
+
+    // === ТАЙМЕР БЛАЙНДОВ ===
+    function startBlindTimerLoop() {
+        if (timerInterval) clearInterval(timerInterval);
+        if (state.blind_sec <= 0) return;
+        timerInterval = setInterval(() => {
+            if (!isHost || state.timer_paused || state.stage === "WAITING") return;
+            if (state.time_left > 0) {
+                state.time_left--;
+                if (state.time_left === 0) {
+                    state.pending_double = true;
+                }
+                broadcast();
+            }
+        }, 1000);
+    }
+
+    function toggleTimerPause() {
+        if (!isHost || state.blind_sec <= 0) return;
+        state.timer_paused = !state.timer_paused;
+        broadcast();
+    }
+
+    function formatTime(sec) {
+        const m = Math.floor(sec / 60).toString().padStart(2, "0");
+        const s = (sec % 60).toString().padStart(2, "0");
+        return `${m}:${s}`;
+    }
+
+    // === ВАЙТЛИСТ ===
+    function isAllowed(id, name) {
+        if (!state.wl_enabled) return true;
+        return state.whitelist.some(w => w.id === id || (w.name && w.name.toLowerCase() === name.toLowerCase()));
+    }
+
+    function openWlModal() { renderWlModal(); document.getElementById("wlModal").style.display = "flex"; }
+    function closeWlModal() { document.getElementById("wlModal").style.display = "none"; }
+
+    function toggleWlMode(val) { state.wl_enabled = val; broadcast(); }
+
+    function addManualWl() {
+        const val = document.getElementById("wlInput").value.trim();
+        if (!val) return;
+        const isNumeric = /^\d+$/.test(val);
+        state.whitelist.push(isNumeric ? { id: val, name: "ID " + val } : { id: "", name: val });
+        document.getElementById("wlInput").value = "";
+        broadcast();
+    }
+
+    function approvePending(id) {
+        const req = state.pending.find(x => x.id === id);
+        if (!req) return;
+        state.pending = state.pending.filter(x => x.id !== id);
+        state.whitelist.push({ id: req.id, name: req.name });
+        addPlayerLogic(req.id, req.name);
+        broadcast();
+    }
+
+    function rejectPending(id) {
+        state.pending = state.pending.filter(x => x.id !== id);
+        broadcast();
+    }
+
+    function removeWl(idx) {
+        const removed = state.whitelist.splice(idx, 1)[0];
+        if (removed && removed.id && removed.id !== myId) kickPlayer(removed.id);
+        broadcast();
+    }
+
+    function kickPlayer(id) {
+        state.players = state.players.filter(p => p.id !== id);
+        if (client && client.connected) {
+            client.publish(topicState(), JSON.stringify({ type: "KICKED", target_id: id }));
+        }
+        broadcast();
+    }
+
+    function renderWlModal() {
+        document.getElementById("modalWlToggle").checked = state.wl_enabled;
+        const pList = document.getElementById("pendingList");
+        pList.innerHTML = state.pending.length ? "" : "<div style='font-size:12px; opacity:0.5;'>Нет новых заявок</div>";
+        state.pending.forEach(req => {
+            pList.innerHTML += `
+                <div class="wl-item">
+                    <span>${req.name} <small style="opacity:0.6;">(${req.id})</small></span>
+                    <div style="display:flex; gap:6px;">
+                        <button class="call" style="padding:5px 10px; font-size:12px;" onclick="approvePending('${req.id}')">Пустить</button>
+                        <button class="fold" style="padding:5px 10px; font-size:12px;" onclick="rejectPending('${req.id}')">✕</button>
+                    </div>
+                </div>`;
+        });
+
+        const aList = document.getElementById("approvedList");
+        aList.innerHTML = "";
+        state.whitelist.forEach((w, idx) => {
+            const isSelf = w.id === myId;
+            aList.innerHTML += `
+                <div class="wl-item">
+                    <span>${w.name} ${w.id ? `<small style="opacity:0.6;">(${w.id})</small>` : ""}</span>
+                    ${isSelf ? "<small style='opacity:0.5;'>Хост</small>" : `<button class="fold" style="flex:0; padding:4px 10px; font-size:12px;" onclick="removeWl(${idx})">Удалить</button>`}
+                </div>`;
+        });
+    }
+
+    // === ЛОГИКА ИГРЫ И САЙД-ПОТОВ ===
+    function handleCommand(msg) {
+        if (!isHost) return;
+        const { cmd } = msg;
+
+        if (cmd === "join") {
+            const existing = state.players.find(p => p.id === msg.id);
+            if (existing) { existing.name = msg.name; broadcast(); return; }
+            if (isAllowed(msg.id, msg.name)) {
+                addPlayerLogic(msg.id, msg.name);
+            } else if (!state.pending.some(x => x.id === msg.id)) {
+                state.pending.push({ id: msg.id, name: msg.name });
+            }
+        }
+        else if (cmd === "start") startHandLogic();
+        else if (cmd === "action") actionLogic(msg.id, msg.act, Number(msg.amount || 0));
+        else if (cmd === "award_pot") awardCurrentPotLogic(msg.winner_ids);
+        else if (cmd === "rebuy") {
+            const p = state.players.find(x => x.id === msg.id);
+            if (p) p.stack += state.start_stack;
+        }
+        broadcast();
+    }
+
+    function hostUndo() { if (isHost && historyStack.length) { state = JSON.parse(historyStack.pop()); broadcast(); } }
+    function hostBlinds() { if (isHost) { state.sb *= 2; state.bb *= 2; broadcast(); } }
+    function hostReset() {
+        if (!isHost || !confirm("Сбросить банк и начать заново?")) return;
+        state.pot = 0; state.pots = []; state.stage = "WAITING";
+        state.players.forEach(p => { p.bet = 0; p.total_bet = 0; p.folded = false; p.all_in = false; });
+        broadcast();
+    }
+
+    function addPlayerLogic(id, name) {
+        if (state.players.some(p => p.id === id)) return;
+        state.players.push({
+            id, name, stack: state.start_stack, bet: 0, total_bet: 0,
+            folded: (state.stage !== "WAITING"), all_in: false, acted: false
+        });
+    }
+
+    function nextActive(startIdx) {
+        const n = state.players.length;
+        for (let i = 1; i <= n; i++) {
+            const idx = (startIdx + i) % n;
+            if (!state.players[idx].folded && !state.players[idx].all_in) return idx;
+        }
+        return startIdx;
+    }
+
+    function postBlind(idx, amount) {
+        const p = state.players[idx];
+        const actual = Math.min(p.stack, amount);
+        p.stack -= actual;
+        p.bet += actual;
+        p.total_bet += actual;
+        state.pot += actual;
+        if (p.stack === 0) p.all_in = true;
+    }
+
+    function startHandLogic() {
+        const active = state.players.filter(p => p.stack > 0);
+        if (active.length < 2) return;
+        snapshot();
+
+        if (state.pending_double) {
+            state.sb *= 2;
+            state.bb *= 2;
+            state.pending_double = false;
+            state.time_left = state.blind_sec;
+        }
+
+        state.pot = 0;
+        state.pots = [];
+        state.stage = "PREFLOP";
+        state.current_bet = state.bb;
+        state.min_raise = state.bb;
+
+        state.players.forEach(p => {
+            p.bet = 0;
+            p.total_bet = 0;
+            p.folded = (p.stack === 0);
+            p.all_in = false;
+            p.acted = false;
+        });
+
+        const n = state.players.length;
+        state.dealer_idx = (state.dealer_idx + 1) % n;
+        while (state.players[state.dealer_idx].folded) state.dealer_idx = (state.dealer_idx + 1) % n;
+
+        const sbIdx = n > 2 ? nextActive(state.dealer_idx) : state.dealer_idx;
+        const bbIdx = nextActive(sbIdx);
+
+        postBlind(sbIdx, state.sb);
+        postBlind(bbIdx, state.bb);
+        state.turn_idx = nextActive(bbIdx);
+    }
+
+    function actionLogic(uid, act, amount) {
+        if (state.stage === "WAITING" || state.stage === "SHOWDOWN") return;
+        const p = state.players[state.turn_idx];
+        if (!p || p.id !== uid) return;
+
+        snapshot();
+
+        if (act === "fold") {
+            p.folded = true;
+            p.acted = true;
+        } else if (act === "call") {
+            const toCall = state.current_bet - p.bet;
+            const actual = Math.min(p.stack, toCall);
+            p.stack -= actual;
+            p.bet += actual;
+            p.total_bet += actual;
+            state.pot += actual;
+            p.acted = true;
+            if (p.stack === 0) p.all_in = true;
+        } else if (act === "raise") {
+            const target = Math.max(amount, state.current_bet + state.min_raise);
+            const diff = target - p.bet;
+            const actual = Math.min(p.stack, diff);
+            const newBet = p.bet + actual;
+            if (newBet > state.current_bet) {
+                state.min_raise = Math.max(state.bb, newBet - state.current_bet);
+                state.current_bet = newBet;
+                state.players.forEach(other => {
+                    if (!other.folded && !other.all_in) other.acted = false;
+                });
+            }
+            p.stack -= actual;
+            p.bet = newBet;
+            p.total_bet += actual;
+            state.pot += actual;
+            p.acted = true;
+            if (p.stack === 0) p.all_in = true;
+        }
+
+        checkRoundEnd();
+    }
+
+    function calculateSidePots() {
+        const contributors = state.players.filter(p => p.total_bet > 0);
+        const levels = [...new Set(contributors.map(p => p.total_bet))].sort((a, b) => a - b);
+        let prevLevel = 0;
+        const pots = [];
+
+        for (const lvl of levels) {
+            const diff = lvl - prevLevel;
+            if (diff <= 0) continue;
+            let potAmount = 0;
+            const eligible = [];
+
+            state.players.forEach(p => {
+                if (p.total_bet >= lvl) {
+                    potAmount += diff;
+                    if (!p.folded) eligible.push(p.id);
+                } else if (p.total_bet > prevLevel) {
+                    potAmount += (p.total_bet - prevLevel);
+                }
+            });
+
+            if (potAmount > 0 && eligible.length > 0) {
+                if (pots.length > 0 && JSON.stringify(pots[pots.length - 1].eligible) === JSON.stringify(eligible)) {
+                    pots[pots.length - 1].amount += potAmount;
+                } else {
+                    pots.push({ amount: potAmount, eligible });
+                }
+            }
+            prevLevel = lvl;
+        }
+        return pots;
+    }
+
+    function checkRoundEnd() {
+        const inHand = state.players.filter(p => !p.folded);
+        if (inHand.length === 1) {
+            inHand[0].stack += state.pot;
+            state.pot = 0;
+            state.pots = [];
+            state.stage = "WAITING";
+            return;
+        }
+
+        const canAct = inHand.filter(p => !p.all_in);
+        const allMatched = canAct.every(p => p.bet === state.current_bet && p.acted);
+
+        if (allMatched) {
+            state.players.forEach(p => { p.bet = 0; p.acted = false; });
+            state.current_bet = 0;
+            state.min_raise = state.bb;
+
+            const stages = ["PREFLOP", "FLOP", "TURN", "RIVER", "SHOWDOWN"];
+            state.stage = stages[stages.indexOf(state.stage) + 1];
+
+            if (state.stage !== "SHOWDOWN" && canAct.length > 1) {
+                state.turn_idx = nextActive(state.dealer_idx);
+            } else {
+                state.stage = "SHOWDOWN";
+                state.pots = calculateSidePots();
+            }
+        } else {
+            state.turn_idx = nextActive(state.turn_idx);
+        }
+    }
+
+    function awardCurrentPotLogic(winnerIds) {
+        if (state.stage !== "SHOWDOWN" || !state.pots.length || !winnerIds || !winnerIds.length) return;
+        snapshot();
+        const currentPot = state.pots.shift();
+        const share = Math.floor(currentPot.amount / winnerIds.length);
+        let remainder = currentPot.amount - (share * winnerIds.length);
+
+        const n = state.players.length;
+        const orderedWinners = [];
+        for (let i = 1; i <= n; i++) {
+            const p = state.players[(state.dealer_idx + i) % n];
+            if (winnerIds.includes(p.id)) orderedWinners.push(p);
+        }
+
+        orderedWinners.forEach(w => {
+            w.stack += share + (remainder > 0 ? 1 : 0);
+            if (remainder > 0) remainder--;
+        });
+
+        state.pot -= currentPot.amount;
+        if (state.pots.length === 0) {
+            state.pot = 0;
+            state.stage = "WAITING";
+        }
+    }
+
+    // === ОТРИСОВКА ИНТЕРФЕЙСА ===
+    function toggleWinnerSelection(id) {
+        if (selectedWinners.includes(id)) {
+            selectedWinners = selectedWinners.filter(x => x !== id);
+        } else {
+            selectedWinners.push(id);
+        }
+        renderControls();
+    }
+
+    function confirmWinners() {
+        if (!selectedWinners.length) return;
+        sendCmd({ cmd: "award_pot", winner_ids: selectedWinners });
+    }
+
+    function render() {
+        document.getElementById("pot").innerText = state.pot;
+        document.getElementById("stage").innerText = state.stage;
+        document.getElementById("blindsInfo").innerText = `Блайнды: ${state.sb} / ${state.bb}${state.pending_double ? " (⏳ x2)" : ""}`;
+
+        const tBox = document.getElementById("timerBox");
+        if (state.blind_sec > 0) {
+            tBox.style.display = "inline-block";
+            tBox.innerText = `${state.timer_paused ? "⏸" : "⏱"} ${formatTime(state.time_left)}`;
+        } else {
+            tBox.style.display = "none";
+        }
+
+        const adminBar = document.getElementById("adminBar");
+        adminBar.style.display = isHost ? "flex" : "none";
+        if (isHost) {
+            const wlBtn = adminBar.children[2];
+            wlBtn.innerText = state.pending.length ? `🛡 Вайтлист (${state.pending.length})` : "🛡 Вайтлист";
+        }
+
+        const spInfo = document.getElementById("sidepotsInfo");
+        if (state.stage === "SHOWDOWN" && state.pots.length > 1) {
+            spInfo.innerText = state.pots.map((pt, i) => `${i === 0 ? "Основной" : "Побочный #" + i}: ${pt.amount}`).join(" | ");
+        } else {
+            spInfo.innerText = "";
+        }
+
+        const list = document.getElementById("playersList");
+        list.innerHTML = "";
+
+        state.players.forEach((p, idx) => {
+            const isTurn = (state.stage !== "WAITING" && state.stage !== "SHOWDOWN" && idx === state.turn_idx);
+            const isDealer = (idx === state.dealer_idx);
+            const div = document.createElement("div");
+            div.className = `player ${isTurn ? "active" : ""} ${p.folded ? "folded" : ""}`;
+            div.innerHTML = `
+                <div>
+                    <strong>${p.name}</strong> ${p.id === myId ? "(Вы)" : ""}
+                    ${isDealer ? '<span class="badge">D</span>' : ""}
+                    <div style="font-size:12px; opacity:0.7;">
+                        ${p.all_in ? "🔥 ALL-IN" : (p.folded ? "Пас" : (p.bet > 0 ? "Ставка: " + p.bet : ""))}
+                    </div>
+                </div>
+                <div style="text-align:right;">
+                    <div style="font-size:18px; font-weight:bold;">${p.stack}</div>
+                    ${p.stack === 0 && state.stage === "WAITING" && isHost ? `<button class="secondary" style="padding:4px 8px; margin-top:4px;" onclick="sendCmd({cmd:'rebuy', id:'${p.id}'})">+${state.start_stack}</button>` : ""}
+                </div>`;
+            list.appendChild(div);
+        });
+
+        renderControls();
+    }
+
+    function renderControls() {
+        const box = document.getElementById("controls");
+        box.innerHTML = "";
+
+        const amIInTable = state.players.some(p => p.id === myId);
+        if (!amIInTable && !isHost) {
+            box.innerHTML = `<div style="text-align:center; padding:12px; color:#ffcc00;">⏳ Заявка отправлена хосту. Ожидайте подтверждения...</div>`;
+            return;
+        }
+
+        if (state.stage === "WAITING") {
+            if (state.players.length >= 2) {
+                box.innerHTML = isHost
+                    ? `<button onclick="sendCmd({cmd:'start'})">🃏 Начать раздачу</button>`
+                    : `<div style="text-align:center; opacity:0.8;">Ждем, пока хост начнет раздачу...</div>`;
+            } else {
+                box.innerHTML = `<div style="text-align:center; opacity:0.7;">Скажите друзьям код: <strong>${roomCode}</strong></div>`;
+            }
+            return;
+        }
+
+        if (state.stage === "SHOWDOWN") {
+            const activePot = state.pots[0];
+            if (!isHost) {
+                box.innerHTML = `<div style="text-align:center; opacity:0.8;">Вскрытие! Хост распределяет банк (${activePot ? activePot.amount : state.pot})...</div>`;
+                return;
+            }
+            const potLabel = state.pots.length > 1 ? `Побочный/Основной банк (${activePot.amount})` : `Банк (${activePot.amount})`;
+            let html = `<div style="text-align:center; margin-bottom:6px; font-weight:bold; font-size:14px;">${potLabel} — выберите победителя (или двоих для деления):</div><div class="btn-row" style="flex-wrap:wrap;">`;
+            state.players.filter(p => activePot.eligible.includes(p.id)).forEach(p => {
+                const isSel = selectedWinners.includes(p.id);
+                html += `<button class="${isSel ? "selected-win" : "secondary"}" onclick="toggleWinnerSelection('${p.id}')">${isSel ? "✅ " : "🏆 "}${p.name}</button>`;
+            });
+            html += `</div>`;
+            if (selectedWinners.length > 0) {
+                const btnText = selectedWinners.length > 1 ? `🤝 Разделить банк между ${selectedWinners.length}` : "💰 Отдать банк победителю";
+                html += `<div class="btn-row"><button class="call" onclick="confirmWinners()">${btnText}</button></div>`;
+            }
+            box.innerHTML = html;
+            return;
+        }
+
+        const cur = state.players[state.turn_idx];
+        if (!cur || cur.id !== myId) {
+            box.innerHTML = `<div style="text-align:center; padding:15px; opacity:0.8;">Сейчас ходит: <strong>${cur?.name}</strong></div>`;
+            return;
+        }
+
+        const toCall = state.current_bet - cur.bet;
+        const minRaise = Math.min(cur.stack + cur.bet, state.current_bet + state.min_raise);
+        const maxRaise = cur.stack + cur.bet;
+
+        box.innerHTML = `
+            <div>
+                <div style="display:flex; justify-content:space-between; font-size:13px;">
+                    <span>Рейз до: <strong id="raiseVal">${minRaise}</strong></span>
+                    <span>Макс: ${maxRaise}</span>
+                </div>
+                <input type="range" id="raiseSlider" min="${minRaise}" max="${maxRaise}" step="${state.sb}" value="${minRaise}"
+                    oninput="document.getElementById('raiseVal').innerText = this.value">
+            </div>
+            <div class="btn-row">
+                <button class="secondary" onclick="setRaise(${Math.floor(state.pot / 2) + state.current_bet})">1/2 Банка</button>
+                <button class="secondary" onclick="setRaise(${state.pot + state.current_bet})">Банк</button>
+                <button class="secondary" onclick="setRaise(${maxRaise})">All-In</button>
+            </div>
+            <div class="btn-row">
+                <button class="fold" onclick="sendCmd({cmd:'action', id:'${myId}', act:'fold'})">Фолд</button>
+                <button class="call" onclick="sendCmd({cmd:'action', id:'${myId}', act:'call'})">${toCall === 0 ? "Чек" : "Колл " + toCall}</button>
+                <button onclick="sendCmd({cmd:'action', id:'${myId}', act:'raise', amount: document.getElementById('raiseSlider').value})">Рейз</button>
+            </div>`;
+    }
+
+    function setRaise(val) {
+        const slider = document.getElementById("raiseSlider");
+        if (!slider) return;
+        const clamped = Math.max(Number(slider.min), Math.min(Number(slider.max), val));
+        slider.value = clamped;
+        document.getElementById("raiseVal").innerText = clamped;
+    }
+</script>
+</body>
+</html>
